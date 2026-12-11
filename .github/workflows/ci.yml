@@ -23,3 +23,5 @@ jobs:
         run: node --test
       - name: Run synthetic demo
         run: node json-number-audit.mjs demo --json
+      - name: Run synthetic NDJSON demo
+        run: node json-number-audit.mjs demo --ndjson --json

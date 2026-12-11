@@ -9,12 +9,12 @@ import { fileURLToPath } from 'node:url';
 const cli = fileURLToPath(new URL('../json-number-audit.mjs', import.meta.url));
 const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' });
 
-function audit(input) {
+function audit(input, ...flags) {
   const directory = mkdtempSync(join(tmpdir(), 'number-audit-'));
   try {
     const file = join(directory, 'input file.json');
     writeFileSync(file, input);
-    return run('audit', file, '--json');
+    return run('audit', file, ...flags, '--json');
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -100,4 +100,78 @@ test('demo is labeled, succeeds, and shows its four deliberate differences', () 
     '/orders/0/id', '/measurements/large', '/measurements/tiny', '/measurements/signed~1zero',
   ]);
   assert.match(run('demo').stdout, /^Synthetic demo/);
+});
+
+test('NDJSON uses physical line numbers and resets pointers for each record', () => {
+  const result = audit('\uFEFF \t\r\n{"left/":9007199254740993}\r\n\n-0', '--ndjson');
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.format, 'ndjson');
+  assert.equal(report.records, 2);
+  assert.equal(report.synthetic, false);
+  assert.deepEqual(report.findings.map(({ line, pointer, reason }) => [line, pointer, reason]), [
+    [2, '/left~1', 'rounded'], [4, '', 'negative-zero'],
+  ]);
+  const empty = audit('\n \t\r\n', '--ndjson');
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.equal(JSON.parse(empty.stdout).records, 0);
+});
+
+test('NDJSON caps findings across the entire capture', () => {
+  const result = audit('{"id":9007199254740993}\n'.repeat(105), '--ndjson');
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.records, 105);
+  assert.equal(report.changed, 105);
+  assert.equal(report.omitted, 5);
+  assert.equal(report.findings.length, 100);
+  assert.equal(report.findings.at(-1).line, 100);
+});
+
+test('NDJSON streams files above the JSON size limit and handles split UTF-8', () => {
+  // The first byte of the two-byte character sits at the end of a read chunk.
+  const prefix = '{"label":"';
+  const first = prefix + 'a'.repeat(65536 - prefix.length - 1) + 'é","id":9007199254740993}\n';
+  const large = '"' + 'a'.repeat(2_200_000) + '"\n';
+  const result = audit(first + large + large, '--ndjson');
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.records, 3);
+  assert.equal(report.findings[0].line, 1);
+  assert.equal(report.findings[0].pointer, '/id');
+});
+
+test('NDJSON gives a sanitized line error and omits partial reports', () => {
+  const result = audit('-0\n\n{"private details": }\n', '--ndjson');
+  assert.equal(result.status, 2);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /NDJSON line 3 is not valid JSON/);
+  assert.doesNotMatch(result.stderr, /private details/);
+});
+
+test('NDJSON bounds each record and rejects bare CR, invalid UTF-8 and later BOMs', () => {
+  const max = 4 * 1024 * 1024;
+  const valid = audit('"' + 'a'.repeat(max - 2) + '"\r\n', '--ndjson');
+  assert.equal(valid.status, 0, valid.stderr);
+  for (const [input, message] of [
+    ['null\n"' + 'a'.repeat(max) + '"\n', /line 2 exceeds 4 MiB/],
+    ['1\r  \n', /line 1 contains a bare carriage return/],
+    [Buffer.from([0x31, 0x0a, 0xff]), /line 2 contains invalid UTF-8/],
+    ['null\n\uFEFFnull\n', /line 2 is not valid JSON/],
+  ]) {
+    const result = audit(input, '--ndjson');
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, message);
+  }
+});
+
+test('NDJSON demo is labeled and renders line numbers in text and JSON', () => {
+  const result = run('demo', '--json', '--ndjson');
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.synthetic, true);
+  assert.equal(report.records, 2);
+  assert.deepEqual(report.findings.map(({ line }) => line), [1, 2]);
+  assert.match(run('demo', '--ndjson').stdout, /Line 2 "\/latency"/);
+  assert.equal(run('demo', '--ndjson', '--ndjson').status, 2);
 });

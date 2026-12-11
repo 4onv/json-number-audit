@@ -3,10 +3,13 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 
 const MAX_BYTES = 4 * 1024 * 1024;
+const MAX_NDJSON_BYTES = 64 * 1024 * 1024;
+const CHUNK_BYTES = 64 * 1024;
 const MAX_FINDINGS = 100;
 
 const demo = '{"orders":[{"id":9007199254740993,"total":0.1}],' +
   '"measurements":{"large":1e400,"tiny":1e-400,"signed/zero":-0},"equivalent":1.000e+3}';
+const ndjsonDemo = Buffer.from('{"id":9007199254740993,"total":0.1}\n{"id":7,"latency":1e-400}\n');
 
 class ChangedNumber {
   constructor(reason, source, serialized) {
@@ -62,10 +65,8 @@ function* entries(value) {
   for (const key of Object.keys(value)) yield [key, value[key]];
 }
 
-function audit(text, synthetic) {
+function collectFindings(text, report, line) {
   const root = JSON.parse(text, preserveChangedNumbers);
-  const findings = [];
-  let changed = 0;
   const path = [];
   const stack = [[[null, root]][Symbol.iterator]()];
   while (stack.length) {
@@ -78,10 +79,12 @@ function audit(text, synthetic) {
     const [key, value] = entry;
     if (key !== null) path.push(key);
     if (value instanceof ChangedNumber) {
-      changed++;
-      if (findings.length < MAX_FINDINGS) {
+      report.changed++;
+      if (report.findings.length < MAX_FINDINGS) {
         const pointer = path.map(part => '/' + part.replaceAll('~', '~0').replaceAll('/', '~1')).join('');
-        findings.push({ ...preview('pointer', pointer, 512), ...value });
+        const finding = { ...preview('pointer', pointer, 512), ...value };
+        if (line !== undefined) finding.line = line;
+        report.findings.push(finding);
       }
     } else if (value !== null && typeof value === 'object') {
       stack.push(entries(value));
@@ -89,53 +92,113 @@ function audit(text, synthetic) {
     }
     if (key !== null) path.pop();
   }
-  return { synthetic, changed, omitted: changed - findings.length, findings };
 }
 
-function readJson(file) {
+function* readChunks(file, maxBytes) {
   const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error('Input must be a regular file.');
-    if (stat.size > MAX_BYTES) throw new Error('Input exceeds 4 MiB.');
-    const bytes = Buffer.allocUnsafe(MAX_BYTES + 1);
-    let length = 0;
-    while (length < bytes.length) {
-      const read = readSync(fd, bytes, length, bytes.length - length);
-      if (read === 0) break;
-      length += read;
+    const tooLarge = 'Input exceeds ' + maxBytes / (1024 * 1024) + ' MiB.';
+    if (stat.size > maxBytes) throw new Error(tooLarge);
+    let total = 0;
+    while (true) {
+      const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
+      const read = readSync(fd, chunk, 0, chunk.length);
+      if (read === 0) return;
+      total += read;
+      if (total > maxBytes) throw new Error(tooLarge);
+      yield chunk.subarray(0, read);
     }
-    if (length > MAX_BYTES) throw new Error('Input exceeds 4 MiB.');
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length));
   } finally {
     closeSync(fd);
   }
 }
 
-const usage = 'Usage: node json-number-audit.mjs audit FILE [--json]\n' +
-  '       node json-number-audit.mjs demo [--json]';
+function scanNdjson(chunks, report) {
+  report.format = 'ndjson';
+  report.records = 0;
+  // One extra byte allows a CR before the newline at the exact record limit.
+  const record = Buffer.allocUnsafe(MAX_BYTES + 1);
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  let length = 0;
+  let line = 1;
+  const tooLong = () => new Error('NDJSON line ' + line + ' exceeds 4 MiB.');
+
+  function finishLine(terminated) {
+    const size = terminated && record[length - 1] === 13 ? length - 1 : length;
+    if (size > MAX_BYTES) throw tooLong();
+    let text;
+    try {
+      text = decoder.decode(record.subarray(0, size));
+    } catch {
+      throw new Error('NDJSON line ' + line + ' contains invalid UTF-8.');
+    }
+    if (line === 1) text = text.replace(/^\uFEFF/u, '');
+    if (text.includes('\r')) throw new Error('NDJSON line ' + line + ' contains a bare carriage return.');
+    if (!/^[ \t]*$/.test(text)) {
+      try {
+        collectFindings(text, report, line);
+      } catch (error) {
+        if (error instanceof SyntaxError) throw new Error('NDJSON line ' + line + ' is not valid JSON.');
+        if (error instanceof RangeError) throw new Error('NDJSON line ' + line + ' exceeds the parser depth limit.');
+        throw error;
+      }
+      report.records++;
+    }
+    length = 0;
+    line++;
+  }
+
+  for (const chunk of chunks) {
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf(10, start);
+      const end = newline === -1 ? chunk.length : newline;
+      if (length + end - start > record.length) throw tooLong();
+      length += chunk.copy(record, length, start, end);
+      if (newline !== -1) finishLine(true);
+      start = end + 1;
+    }
+  }
+  if (length) finishLine(false);
+}
+
+const usage = 'Usage: node json-number-audit.mjs audit FILE [--ndjson] [--json]\n' +
+  '       node json-number-audit.mjs demo [--ndjson] [--json]';
 
 function run(args) {
   if (args.length === 1 && ['--help', '-h'].includes(args[0])) {
     console.log(usage);
     return 0;
   }
-  const asJson = args.at(-1) === '--json';
-  const [command, file, ...extras] = asJson ? args.slice(0, -1) : args;
+  const [command] = args;
   const synthetic = command === 'demo';
-  if (!(synthetic && file === undefined) && !(command === 'audit' && file && !extras.length)) {
+  const file = synthetic ? undefined : args[1];
+  const flags = args.slice(synthetic ? 1 : 2);
+  if ((!synthetic && (command !== 'audit' || !file || ['--json', '--ndjson'].includes(file))) ||
+      flags.some(flag => flag !== '--json' && flag !== '--ndjson') || new Set(flags).size !== flags.length) {
     console.error(usage);
     return 2;
   }
-  const report = audit(synthetic ? demo : readJson(file), synthetic);
-  if (asJson) {
+  const report = { synthetic, changed: 0, omitted: 0, findings: [] };
+  if (flags.includes('--ndjson')) {
+    scanNdjson(synthetic ? [ndjsonDemo] : readChunks(file, MAX_NDJSON_BYTES), report);
+  } else {
+    const text = synthetic ? demo :
+      new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat([...readChunks(file, MAX_BYTES)]));
+    collectFindings(text, report);
+  }
+  report.omitted = report.changed - report.findings.length;
+  if (flags.includes('--json')) {
     console.log(JSON.stringify(report, null, 2));
   } else {
     if (synthetic) console.log('Synthetic demo');
     console.log(report.changed + ' changed numeric values');
     for (const finding of report.findings) {
       const pointer = finding.pointer === '' ? '(root)' : JSON.stringify(finding.pointer);
-      console.log(pointer + (finding.pointerTruncated ? '…' : '') + '  ' + finding.source +
+      const location = finding.line === undefined ? pointer : 'Line ' + finding.line + ' ' + pointer;
+      console.log(location + (finding.pointerTruncated ? '…' : '') + '  ' + finding.source +
         (finding.sourceTruncated ? '…' : '') + ' → ' + finding.serialized + '  ' + finding.reason);
     }
     if (report.omitted) console.log(report.omitted + ' further findings omitted.');
