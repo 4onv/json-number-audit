@@ -80,7 +80,9 @@ function collectFindings(text, report, line) {
     if (key !== null) path.push(key);
     if (value instanceof ChangedNumber) {
       report.changed++;
-      if (report.findings.length < MAX_FINDINGS) {
+      if (report.byReason) {
+        report.byReason[value.reason]++;
+      } else if (report.findings.length < MAX_FINDINGS) {
         const pointer = path.map(part => '/' + part.replaceAll('~', '~0').replaceAll('/', '~1')).join('');
         const finding = { ...preview('pointer', pointer, 512), ...value };
         if (line !== undefined) finding.line = line;
@@ -138,7 +140,9 @@ function scanNdjson(chunks, report) {
     if (text.includes('\r')) throw new Error('NDJSON line ' + line + ' contains a bare carriage return.');
     if (!/^[ \t]*$/.test(text)) {
       try {
+        const before = report.changed;
         collectFindings(text, report, line);
+        if (report.byReason && report.changed > before) report.affectedRecords++;
       } catch (error) {
         if (error instanceof SyntaxError) throw new Error('NDJSON line ' + line + ' is not valid JSON.');
         if (error instanceof RangeError) throw new Error('NDJSON line ' + line + ' exceeds the parser depth limit.');
@@ -164,8 +168,8 @@ function scanNdjson(chunks, report) {
   if (length) finishLine(false);
 }
 
-const usage = 'Usage: node json-number-audit.mjs audit FILE [--ndjson] [--json]\n' +
-  '       node json-number-audit.mjs demo [--ndjson] [--json]';
+const usage = 'Usage: node json-number-audit.mjs audit FILE [--ndjson] [--summary] [--json]\n' +
+  '       node json-number-audit.mjs demo [--ndjson] [--summary] [--json]';
 
 function run(args) {
   if (args.length === 1 && ['--help', '-h'].includes(args[0])) {
@@ -176,26 +180,42 @@ function run(args) {
   const synthetic = command === 'demo';
   const file = synthetic ? undefined : args[1];
   const flags = args.slice(synthetic ? 1 : 2);
-  if ((!synthetic && (command !== 'audit' || !file || ['--json', '--ndjson'].includes(file))) ||
-      flags.some(flag => flag !== '--json' && flag !== '--ndjson') || new Set(flags).size !== flags.length) {
+  if ((!synthetic && (command !== 'audit' || !file || ['--json', '--ndjson', '--summary'].includes(file))) ||
+      flags.some(flag => flag !== '--json' && flag !== '--ndjson' && flag !== '--summary') || new Set(flags).size !== flags.length) {
     console.error(usage);
     return 2;
   }
   const report = { synthetic, changed: 0, omitted: 0, findings: [] };
+  const summary = flags.includes('--summary');
+  if (summary) {
+    report.byReason = { rounded: 0, overflow: 0, underflow: 0, 'negative-zero': 0 };
+    report.affectedRecords = 0;
+  }
   if (flags.includes('--ndjson')) {
     scanNdjson(synthetic ? [ndjsonDemo] : readChunks(file, MAX_NDJSON_BYTES), report);
   } else {
     const text = synthetic ? demo :
       new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat([...readChunks(file, MAX_BYTES)]));
     collectFindings(text, report);
+    if (summary) {
+      report.records = 1;
+      report.affectedRecords = Number(report.changed > 0);
+    }
   }
-  report.omitted = report.changed - report.findings.length;
+  if (summary) {
+    delete report.findings;
+    delete report.omitted;
+  } else report.omitted = report.changed - report.findings.length;
   if (flags.includes('--json')) {
     console.log(JSON.stringify(report, null, 2));
   } else {
     if (synthetic) console.log('Synthetic demo');
     console.log(report.changed + ' changed numeric values');
-    for (const finding of report.findings) {
+    if (summary) {
+      console.log(report.affectedRecords + ' of ' + report.records + ' records affected');
+      for (const [reason, count] of Object.entries(report.byReason)) console.log(reason + ': ' + count);
+    }
+    for (const finding of report.findings ?? []) {
       const pointer = finding.pointer === '' ? '(root)' : JSON.stringify(finding.pointer);
       const location = finding.line === undefined ? pointer : 'Line ' + finding.line + ' ' + pointer;
       console.log(location + (finding.pointerTruncated ? '…' : '') + '  ' + finding.source +

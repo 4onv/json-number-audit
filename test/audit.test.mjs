@@ -175,3 +175,16 @@ test('NDJSON demo is labeled and renders line numbers in text and JSON', () => {
   assert.match(run('demo', '--ndjson').stdout, /Line 2 "\/latency"/);
   assert.equal(run('demo', '--ndjson', '--ndjson').status, 2);
 });
+
+test('summary counts all changes beyond the detail cap without disclosing fields', () => {
+  const result = audit('{"private":1e400,"x":1e-400}\n'.repeat(105) + '\n42', '--ndjson', '--summary');
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.stdout), {format:'ndjson', synthetic:false, changed:210, records:106, affectedRecords:105,
+    byReason:{rounded:0, overflow:105, underflow:105, 'negative-zero':0}});
+});
+
+test('summary handles one document and clean data', () => {
+  assert.equal(JSON.parse(audit('[-0,1e400]', '--summary').stdout).affectedRecords, 1);
+  assert.equal(JSON.parse(audit('[]', '--summary').stdout).affectedRecords, 0);
+  assert.equal(audit('bad', '--summary').status, 2);
+});

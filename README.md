@@ -48,3 +48,7 @@ Input is a regular UTF-8 file. A single JSON document can be up to 4 MiB. NDJSON
 Run the tests with `node --test`. Read the [December 6 research notes](docs/research-2026-12-06.md) for the motivating example and alternatives.
 
 MIT licensed.
+
+## Count affected samples without printing readings
+
+Run `node json-number-audit.mjs audit readings.jsonl --ndjson --summary --json` to count affected records and group **all** changes by reason, including those beyond the 100-finding display cap. The summary omits field names, pointers, line locations and values. Several changes in one record count once toward affectedRecords. A single JSON document counts as one record even when its root is an array. Exit codes are unchanged.
